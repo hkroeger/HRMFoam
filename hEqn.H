@@ -20,7 +20,13 @@
      + fvm::div(phi,h,"div(phi,h)")
      ==
      fvc::ddt(p)
-     + fvc::div(phiv,p) - p*fvc::div(phiv+fvc::meshPhi(U))
+     + fvc::div(phiv,p)
+     - p*fvc::div
+       (
+           mesh.moving()
+         ? surfaceScalarField(phiv + fvc::meshPhi(U))
+         : phiv
+       )
      + fvm::laplacian(alphaMix,h) //turbulent enthalpy dispersion
      + turbulence->muEff()*((gradU + gradU.T()) && gradU) // viscous dissipation
      );

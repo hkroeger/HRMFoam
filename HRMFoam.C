@@ -29,19 +29,26 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#ifdef USE_COOLPROP
+#include "coolpropmodelcalc.h"
+#else
+// Refprop
+#include "./propReader/refprop/refprop.H"
+#include "./propReader/utrc/utrc.H"
+#include "./modelCal/modelCalc.H"
+#endif
+
 #include "fvCFD.H"
 #include "dynamicFvMesh.H"
 
 #include "SortableList.H"
-#include "./propReader/refprop/refprop.H"
-#include "./propReader/utrc/utrc.H"
-#include "./modelCal/modelCalc.H"
 #include "turbulentFluidThermoModel.H"
 #include "cellSet.H"
 #include "IOobjectList.H"
 #include "multivariateGaussConvectionScheme.H"
 #include "processorPolyPatch.H"
 #include "interpolationTable.H"
+#include "fvOptions.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -135,9 +142,16 @@ int main(int argc, char *argv[])
           + turbulence->divDevRhoReff(U)
           + fvm::Sp(rho*seal/drag,U)
 	  // could add gravity later?
+            ==
+            fvOptions(rho, U)
         );
 
+        //UEqn.relax();
+        fvOptions.constrain(UEqn);
+
         solve(UEqn == -fvc::grad(p));
+
+        fvOptions.correct(U);
 
 	// rUA is reciporical of the diag. term of A
         rUA = 1.0/UEqn.A();
@@ -214,6 +228,9 @@ int main(int argc, char *argv[])
 
             p.relax();
 
+            p.max(Model.pMin());
+            p.min(Model.pMax());
+
 	    p.correctBoundaryConditions();
 
             dp = pSave - p;
@@ -258,7 +275,7 @@ int main(int argc, char *argv[])
 
 	Vap_Mol_a = Model.Vap_Mol_a();
 	
-        if (Foam::max(mag(U)).value() >5000.00)
+        if (Foam::max(mag(U)).value() >10000.00)
         {
             Warning << "Case diverging: U > 5000 m/s - finalising" << endl;
            runTime.writeAndEnd();

@@ -7,9 +7,9 @@
 #include "fvPatchFieldMapper.H"
 #include "volFields.H"
 #include "EulerDdtScheme.H"
-#include "CrankNicholsonDdtScheme.H"
+#include "CrankNicolsonDdtScheme.H"
 #include "backwardDdtScheme.H"
-#include "boundedBackwardDdtScheme.H"
+// #include "boundedBackwardDdtScheme.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -196,7 +196,7 @@ void pressureTransmissiveFvPatchScalarField::updateCoeffs()
 //DPS:  Note that this is not suitable for incompressible flow
 // because psi would be infinite
 
-    scalarField w = (patch().nf() & Up) + sqrt(gamma/psip);
+    scalarField w( (patch().nf() & Up) + sqrt(gamma/psip) );
         /* This version is a bit unreliable
         ::Foam::max
         (
@@ -207,10 +207,10 @@ void pressureTransmissiveFvPatchScalarField::updateCoeffs()
         */
 
     // Calculate the pressure wave coefficient alpha (See notes)
-    scalarField alpha = w*ldb.deltaT().value()*patch().deltaCoeffs();
+    scalarField alpha( w*ldb.deltaT().value()*patch().deltaCoeffs() );
 
     // Calculate the pressure relaxation coefficient k (See notes)
-    scalarField k = w*ldb.deltaT().value()/lInf_;
+    scalarField k( w*ldb.deltaT().value()/lInf_ );
 
 
     // Non-reflecting outflow boundary
@@ -221,7 +221,7 @@ void pressureTransmissiveFvPatchScalarField::updateCoeffs()
         if
         (
             ddtScheme == fv::EulerDdtScheme<scalar>::typeName
-         || ddtScheme == fv::CrankNicholsonDdtScheme<scalar>::typeName
+         || ddtScheme == fv::CrankNicolsonDdtScheme<scalar>::typeName
         )
         {
             refValue() = (pb0_ + k*pInf_)/(1.0 + k);
@@ -247,7 +247,7 @@ void pressureTransmissiveFvPatchScalarField::updateCoeffs()
         if
         (
             ddtScheme == fv::EulerDdtScheme<scalar>::typeName
-         || ddtScheme == fv::CrankNicholsonDdtScheme<scalar>::typeName
+         || ddtScheme == fv::CrankNicolsonDdtScheme<scalar>::typeName
         )
         {
             refValue() = pb0_;
@@ -256,7 +256,7 @@ void pressureTransmissiveFvPatchScalarField::updateCoeffs()
         else if
         (
             ddtScheme == fv::backwardDdtScheme<scalar>::typeName
-         || ddtScheme == fv::boundedBackwardDdtScheme::typeName
+         // || ddtScheme == fv::boundedBackwardDdtScheme::typeName
         )
         {
             refValue() = (2.0*pb0_ - 0.5*pb00_)/1.5;

@@ -6,7 +6,10 @@ IOdictionary thermophysicalProperties
  (
   "thermophysicalProperties",
   runTime.constant(),
-  mesh,
+  runTime,           // Time registry, NOT mesh — avoids shadowing the
+                     // "thermophysicalProperties" slot in mesh that
+                     // basicThermo (CoolPropModelCalc) must own so that
+                     // lookupThermo() can find it via dynamic_cast<basicThermo*>
   IOobject::MUST_READ,
   IOobject::NO_WRITE
   )

@@ -54,41 +54,11 @@
         mesh
     );
 
-    // enthalpy
-    Info<< "Reading field h\n" << endl;
-    volScalarField h
-    (
-        IOobject
-        (
-            "h",
-            runTime.timeName(),
-            mesh,
-            IOobject::MUST_READ,
-            IOobject::AUTO_WRITE
-        ),
-        mesh
-    );
+    // T is read by CoolPropModelCalc's basicThermo base (MUST_READ).
+    // h is NOT read; it is derived from T via CoolProp PT lookups inside
+    // the CoolPropModelCalc constructor (initFromT), following the heThermo
+    // pattern.  h is exposed as Model.he() after construction.
 
-const dimensionedScalar cp_fake ("cp_fake", dimensionSet(0, 2, -2, -1, 0, 0, 0) ,1.0E3);
-
-{
-Info<< "Writing initial dummy T field\n" << endl;
- volScalarField T
-   (
-      IOobject
-      (
-        "T",
-        runTime.timeName(),
-        mesh,
-        IOobject::NO_READ,
-        IOobject::NO_WRITE
-       ),
-       h/cp_fake
-
-     );
-
-    T.write();
-}
     // density
     Info<< "Reading field rho\n" << endl;
     volScalarField rho
@@ -143,7 +113,12 @@ Info<< "Writing initial dummy T field\n" << endl;
 #   include "compressibleCreatePhi.H"
 
     //object of class modelCalc to calculate the model term
-    modelCalc Model
+#ifdef USE_COOLPROP
+    CoolPropModelCalc
+#else
+    modelCalc
+#endif
+    Model
     (
         theta_0,
         pNonDimExp,
@@ -151,17 +126,21 @@ Info<< "Writing initial dummy T field\n" << endl;
         compressible,
         theta_floor,
         alphaFracExp,
-        h,
         rho,
         x,
-	y,
+        y,
         U,
-	conditionalWrite
+        conditionalWrite
     );
 
 Info << "Creating pressure field \n";
 
     volScalarField& p = Model.p();
+
+    // h is owned by Model and derived from T at startup.
+    // Expose it as a local reference so hEqn.H and the rest of the
+    // solver loop can use the same name as before.
+    volScalarField& h = Model.he();
 
     // used for calculating change in pressure
     volScalarField pSave("pSave",p);
@@ -400,3 +379,4 @@ volScalarField Vap_Mol_a
       zeroGradientFvPatchScalarField::typeName
      );
 
+#include "createFvOptions.H"
