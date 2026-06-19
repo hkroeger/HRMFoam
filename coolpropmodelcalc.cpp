@@ -70,9 +70,16 @@ void Foam::CoolPropModelCalc::buildStates()
         pCrit_ = fluid_->p_critical();
     }
 
+    // pMin_ (from thermophysicalProperties) is chosen for the condensable.
+    // The non-condensable gas may have a higher triple-point pressure —
+    // CoolProp HEOS rejects calls below it.  Use the gas triple point as
+    // the effective lower bound for all gas_ lookups.
+    pMinGas_ = max(pMin_, gas_->trivial_keyed_output(CoolProp::iP_triple));
+
     Info<< "CoolPropModelCalc: backend=" << backend
          << " fluid=" << fluidName_ << " gas=" << gasName_
-         << " pCrit=" << pCrit_ << " Pa" << endl;
+         << " pCrit=" << pCrit_ << " Pa"
+         << " pMinGas=" << pMinGas_ << " Pa" << endl;
 }
 
 
@@ -113,7 +120,7 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
     fluidName_("Water"),
     gasName_("Nitrogen"),
     pCrit_(0.0),
-    pMin_(1.0e3), pMax_(10e6),
+    pMin_(1.0e3), pMax_(10e6), pMinGas_(1.0e3),
     cpGas_("cpGas", dimSpecificHeatCapacity, 1.0e3),
 
     // h_ is NOT read from disk. BCs are derived from T_'s BC types via
@@ -309,9 +316,24 @@ void Foam::CoolPropModelCalc::update_props
         const double muV = fluid_->viscosity();
 
         // --- local temperature from (p,h) of the condensable ---
-        //  (in the two-phase dome this returns Tsat(p); that is fine)
-        fluid_->update(CoolProp::HmassP_INPUTS, hc[c], p);
-        Tf[c] = fluid_->T();
+        //  In the two-phase dome T = Tsat(p); read it from the PQ_INPUTS
+        //  state already in fluid_ (last call was Q=1) rather than calling
+        //  HmassP_INPUTS, which fails for two-phase states at low pressures
+        //  on some CoolProp backends.  For superheated vapour (h > hV)
+        //  HmassP_INPUTS is valid; clip h to hL from below to handle
+        //  start-up enthalpy inconsistencies.
+        {
+            const double h_clip = max(hc[c], hL[c]);
+            if (h_clip < hV[c])
+            {
+                Tf[c] = fluid_->T();   // Tsat(p) from PQ_INPUTS(p,1) above
+            }
+            else
+            {
+                fluid_->update(CoolProp::HmassP_INPUTS, h_clip, p);
+                Tf[c] = fluid_->T();
+            }
+        }
 
         // --- saturation (vapor) pressure at the local temperature ---
         //  RECONCILE: confirm modelCalc used psat(T) (not psat==p) in the
@@ -320,7 +342,10 @@ void Foam::CoolPropModelCalc::update_props
         psat[c] = fluid_->p();
 
         // --- non-condensable gas (single phase from p,h) ---
-        gas_->update(CoolProp::HmassP_INPUTS, hc[c], p);
+        // Use pMinGas_ (>= gas triple-point pressure) rather than pMin_:
+        // CoolProp HEOS rejects pressures below the triple point of the gas.
+        const double p_gas = min(max(pc[c], pMinGas_), pMax_);
+        gas_->update(CoolProp::HmassP_INPUTS, hc[c], p_gas);
         rhog[c]          = gas_->rhomass();
         const double kG  = gas_->conductivity();
         const double muG = gas_->viscosity();
@@ -396,7 +421,8 @@ void Foam::CoolPropModelCalc::update_psi
         const double rhoV_m = fluid_->rhomass();
         const double psiV   = (rhoV_p - rhoV_m) / (2.0 * dp_fd);
 
-        gas_->update(CoolProp::HmassP_INPUTS, h.primitiveField()[c], p);
+        const double p_gas = min(max(pc[c], pMinGas_), pMax_);
+        gas_->update(CoolProp::HmassP_INPUTS, h.primitiveField()[c], p_gas);
         const double psiG =
             gas_->first_partial_deriv(CoolProp::iDmass, CoolProp::iP, CoolProp::iHmass);
 
@@ -455,8 +481,8 @@ Foam::tmp<Foam::volScalarField>
     volScalarField theta
     (
         theta_0_
-       *pow(max(alphaV, scalar(1e-15)), alphaFracExp_.value())
-       *pow(max(dpStar, scalar(1e-15)), pNonDimExp_.value())
+       *pow(max(alphaV, scalar(1e-5)), alphaFracExp_.value())
+       *pow(max(dpStar, scalar(1e-5)), pNonDimExp_.value())
     );
 
     return tmp<volScalarField>(max(theta, theta_floor_));
@@ -559,8 +585,17 @@ Foam::CoolPropModelCalc::modelSource
         const scalar rhoV = fluid_->rhomass();
         const scalar hVc  = fluid_->hmass();
 
-        fluid_->update(CoolProp::HmassP_INPUTS, hf[c], p);
-        const scalar Tloc = fluid_->T();
+        const scalar h_clip = max(hf[c], hLc);
+        scalar Tloc;
+        if (h_clip < hVc)
+        {
+            Tloc = fluid_->T();   // Tsat(p) from PQ_INPUTS(p,1) above
+        }
+        else
+        {
+            fluid_->update(CoolProp::HmassP_INPUTS, h_clip, p);
+            Tloc = fluid_->T();
+        }
         fluid_->update(CoolProp::QT_INPUTS, 0.0, Tloc);
         const scalar psat = fluid_->p();
 

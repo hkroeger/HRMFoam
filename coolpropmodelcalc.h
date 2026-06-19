@@ -90,7 +90,9 @@ class CoolPropModelCalc
     word    fluidName_;     // condensable, e.g. "Water"
     word    gasName_;       // non-condensable, e.g. "Nitrogen"
     scalar  pCrit_;         // critical pressure of condensable [Pa]
-    scalar  pMin_, pMax_;          // numeric floor on pressure for lookups [Pa]
+    scalar  pMin_, pMax_;   // pressure bounds for condensable lookups [Pa]
+    scalar  pMinGas_;       // pressure floor for non-condensable gas lookups [Pa]
+                            // auto-set to max(pMin_, gas triple-point pressure)
     dimensionedScalar cpGas_;
 
     // --- CoolProp states (reused; do NOT use PropsSI per cell) ---
