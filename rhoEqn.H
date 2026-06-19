@@ -10,6 +10,7 @@ tmp<fv::convectionScheme<scalar> > mvConvection
     )
 );
 
+rho.storePrevIter();
 
         // Solve continuity for updated density
 
@@ -30,6 +31,8 @@ tmp<fv::convectionScheme<scalar> > mvConvection
         {
 #          include "lBoundRho.H"
         }
+
+        rho.relax();
 
         // This will ensure that density remains positive.
         // This does not conserve mass

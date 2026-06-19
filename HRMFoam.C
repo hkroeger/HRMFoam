@@ -49,6 +49,7 @@ Description
 #include "processorPolyPatch.H"
 #include "interpolationTable.H"
 #include "fvOptions.H"
+#include "wallFvPatch.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -137,7 +138,7 @@ int main(int argc, char *argv[])
         fvVectorMatrix UEqn
         (
             fvm::ddt(rho, U)
-	  + fvm::div(phi, U,"div(phi,U)")
+          + fvm::div(phi, U,"div(phi,U)")
      //     - fvm::laplacian(Model.mu(), U)
           + turbulence->divDevRhoReff(U)
           + fvm::Sp(rho*seal/drag,U)
@@ -146,7 +147,6 @@ int main(int argc, char *argv[])
             fvOptions(rho, U)
         );
 
-        //UEqn.relax();
         fvOptions.constrain(UEqn);
 
         solve(UEqn == -fvc::grad(p));
@@ -168,7 +168,7 @@ int main(int argc, char *argv[])
 
         dimensionedScalar dpMin
         (
-            //Foam::max(pScale*SMALL, (Foam::max(p) - Foam::min(p))*SMALL)
+          //Foam::max(pScale*SMALL, (Foam::max(p) - Foam::min(p))*SMALL)
             Foam::max(pScale*Foam::sqrt(SMALL), (Foam::max(p) - Foam::min(p))*Foam::sqrt(SMALL)) // suggested by Sasan 10 Nov 2021 - see EP 1548
         );
 
@@ -176,6 +176,7 @@ int main(int argc, char *argv[])
         (
             fvc::interpolate(rUA)*mesh.magSf()*fvc::snGrad(p)
         );
+        pFlux.rename("pFlux");
 
 	doubleScalar pResid = 0;
         int corr = 0;
