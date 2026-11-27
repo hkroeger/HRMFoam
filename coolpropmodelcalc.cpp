@@ -52,6 +52,11 @@ void Foam::CoolPropModelCalc::readControls()
 
     // pCrit: read if pcritical is active, otherwise CoolProp can supply it
     pCrit_ = this->getOrDefault<scalar>("pCrit", 0.0);
+
+    // Adiabatic mode: h_ is set uniformly from the area-averaged enthalpy of
+    // the named inlet patch rather than being reconstructed from (T, p).
+    adiabatic_         = this->getOrDefault<Switch>("adiabatic", false);
+    adiabatInletPatch_ = this->getOrDefault<word>("adiabatInletPatch", word::null);
 }
 
 
@@ -92,6 +97,7 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
         const Switch&            pcritical,
         const Switch&            compressible,
         const dimensionedScalar& theta_floor,
+        const dimensionedScalar& theta_max,
         const dimensionedScalar& alphaFracExp,
         volScalarField&          rho,
         volScalarField&          x,
@@ -107,11 +113,12 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
     fluidThermo(rho.mesh(), word::null),
     mesh_(rho.mesh()),
     theta_0_(theta_0),
-    pNonDimExp_(pNonDimExp),
+    pNonDimExp_(pNonDimExp.value()),
     pcritical_(pcritical),
     compressible_(compressible),
     theta_floor_(theta_floor),
-    alphaFracExp_(alphaFracExp),
+    theta_max_(theta_max),
+    alphaFracExp_(alphaFracExp.value()),
     rho_(rho),
     x_(x),
     y_(y),
@@ -139,7 +146,7 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
 
     psi_
     (
-        IOobject("psi", mesh_.time().timeName(), mesh_,
+        IOobject("thermo:psi", mesh_.time().timeName(), mesh_,
                  IOobject::NO_READ, IOobject::writeOption(conditionalWrite)),
         mesh_,
         dimensionedScalar("psi", dimensionSet(0,-2,2,0,0), 0.0),
@@ -228,7 +235,7 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
     xbar_
     (
         IOobject("xbar", mesh_.time().timeName(), mesh_,
-                 IOobject::NO_READ, IOobject::NO_WRITE),
+                 IOobject::NO_READ, IOobject::writeOption(conditionalWrite)),
         mesh_, dimensionedScalar("xbar", dimless, 0.0),
         zeroGradientFvPatchScalarField::typeName
     ),
@@ -261,6 +268,50 @@ Foam::CoolPropModelCalc::CoolPropModelCalc
     // After this, h_ holds physically consistent values and its boundary
     // conditions are live (fixedEnergy patches will call he(p,T,patchi)).
     initFromT();
+
+    // Adiabatic override: set all interior h_ cells to the area-averaged
+    // enthalpy of the nominated inlet patch.  This preserves the physically
+    // conserved h_in throughout the domain instead of using the local
+    // equilibrium value from (T, p) which would zero out DxDt everywhere.
+    // Non-inlet boundaries are also forced to zeroGradient so that walls
+    // with a fixedValue-T BC do not impose a different h (e.g. h_wall ≠ h_in).
+    if (adiabatic_ && adiabatInletPatch_ != word::null)
+    {
+        const label patchi =
+            mesh_.boundaryMesh().findPatchID(adiabatInletPatch_);
+        if (patchi < 0)
+        {
+            FatalErrorInFunction
+                << "adiabatInletPatch '" << adiabatInletPatch_
+                << "' not found in mesh boundary"
+                << exit(FatalError);
+        }
+
+        // Override all non-inlet patches to zeroGradient so that the
+        // enthalpy is not re-evaluated from the local wall temperature.
+        forAll(h_.boundaryField(), pi)
+        {
+            if (pi == patchi) continue;
+            h_.boundaryFieldRef().set
+            (
+                pi,
+                fvPatchField<scalar>::New
+                (
+                    zeroGradientFvPatchScalarField::typeName,
+                    h_.mesh().boundary()[pi],
+                    h_.internalField()
+                )
+            );
+        }
+
+        const scalarField& hPatch = h_.boundaryField()[patchi];
+        const scalarField& magSf  = mesh_.magSf().boundaryField()[patchi];
+        const scalar hInlet = gSum(hPatch * magSf) / gSum(magSf);
+        Info<< "CoolPropModelCalc: adiabatic=yes — setting h_ uniformly from patch '"
+            << adiabatInletPatch_ << "': h_in = " << hInlet << " J/kg" << endl;
+        h_.primitiveFieldRef() = hInlet;
+        h_.correctBoundaryConditions();
+    }
 
     // Initialise property fields from the freshly derived h
     update_props(h_, x_, y_, rho_);
@@ -303,10 +354,13 @@ void Foam::CoolPropModelCalc::update_props
 
         // --- saturated liquid at local p ---
         fluid_->update(CoolProp::PQ_INPUTS, p, 0.0);
-        rhoL[c]      = fluid_->rhomass();
-        hL[c]        = fluid_->hmass();
-        const double kL  = fluid_->conductivity();
-        const double muL = fluid_->viscosity();
+        rhoL[c]           = fluid_->rhomass();
+        hL[c]             = fluid_->hmass();
+        const double kL      = fluid_->conductivity();
+        const double muL     = fluid_->viscosity();
+
+        const double cpL_sat = fluid_->cpmass();    // for psat extrapolation
+        const double T_sat   = fluid_->T();         // Tsat(p)
 
         // --- saturated vapor at local p ---
         fluid_->update(CoolProp::PQ_INPUTS, p, 1.0);
@@ -315,18 +369,15 @@ void Foam::CoolPropModelCalc::update_props
         const double kV  = fluid_->conductivity();
         const double muV = fluid_->viscosity();
 
-        // --- local temperature from (p,h) of the condensable ---
-        //  In the two-phase dome T = Tsat(p); read it from the PQ_INPUTS
-        //  state already in fluid_ (last call was Q=1) rather than calling
-        //  HmassP_INPUTS, which fails for two-phase states at low pressures
-        //  on some CoolProp backends.  For superheated vapour (h > hV)
-        //  HmassP_INPUTS is valid; clip h to hL from below to handle
+        // --- local mixture temperature from (p,h) ---
+        //  In the two-phase dome T = Tsat(p); for superheated vapour (h > hV)
+        //  use HmassP_INPUTS.  h is clipped to hL from below to handle
         //  start-up enthalpy inconsistencies.
         {
             const double h_clip = max(hc[c], hL[c]);
             if (h_clip < hV[c])
             {
-                Tf[c] = fluid_->T();   // Tsat(p) from PQ_INPUTS(p,1) above
+                Tf[c] = T_sat;
             }
             else
             {
@@ -335,17 +386,31 @@ void Foam::CoolPropModelCalc::update_props
             }
         }
 
-        // --- saturation (vapor) pressure at the local temperature ---
-        //  RECONCILE: confirm modelCalc used psat(T) (not psat==p) in the
-        //  Downar-Zapolski dimensionless pressure.
-        fluid_->update(CoolProp::QT_INPUTS, 0.0, Tf[c]);
-        psat[c] = fluid_->p();
+        // --- saturation pressure for the Downar-Zapolski dpStar ---
+        //  Derived from h (argument), NOT from the mixture temperature T_.
+        //  In two-phase cells Tf = Tsat(p), so psat(Tf) = p → dpStar = 0,
+        //  which kills the relaxation time.  Instead, extrapolate the liquid
+        //  temperature above Tsat using the conserved enthalpy h:
+        //    T_eff = Tsat(p) + max(h - hL, 0) / cpL_sat
+        //  When h > hL(p) (superheated / flashing liquid), T_eff > Tsat(p)
+        //  and psat(T_eff) > p, giving a finite, physically meaningful dpStar.
+        {
+            const double T_crit = fluid_->T_critical();
+            const double dT     = max(hc[c] - hL[c], 0.0) / max(cpL_sat, 1.0);
+            const double T_eff  = min(T_sat + dT, T_crit - 0.5);
+            fluid_->update(CoolProp::QT_INPUTS, 0.0, T_eff);
+            psat[c] = fluid_->p();
+        }
 
-        // --- non-condensable gas (single phase from p,h) ---
-        // Use pMinGas_ (>= gas triple-point pressure) rather than pMin_:
-        // CoolProp HEOS rejects pressures below the triple point of the gas.
+        // --- non-condensable gas (PT_INPUTS, not HmassP_INPUTS) ---
+        // hc[c] is the water-based mixture enthalpy; it is unrelated to the
+        // Nitrogen enthalpy scale and can land inside Nitrogen's two-phase
+        // dome at low pressures near pMinGas_.  Use PT_INPUTS(p, T) instead:
+        // T_ was just computed above for this cell, giving a well-defined
+        // single-phase superheated-vapor state for Nitrogen at any mixture
+        // temperature above its boiling point.
         const double p_gas = min(max(pc[c], pMinGas_), pMax_);
-        gas_->update(CoolProp::HmassP_INPUTS, hc[c], p_gas);
+        gas_->update(CoolProp::PT_INPUTS, p_gas, Tf[c]);
         rhog[c]          = gas_->rhomass();
         const double kG  = gas_->conductivity();
         const double muG = gas_->viscosity();
@@ -397,32 +462,54 @@ void Foam::CoolPropModelCalc::update_psi
     {
         const double p = min(max(pc[c], pMin_), pMax_);
 
-        // first_partial_deriv(iDmass, iP, iHmass) fails on two-phase states
-        // (PQ_INPUTS sets Q=0 or Q=1 exactly on the saturation boundary).
-        // Use a central finite difference in p at constant h instead:
-        //   psi = (d rho/d p)|_h  ≈  (rho(h, p+dp) - rho(h, p-dp)) / (2*dp)
-        // HmassP_INPUTS at (hL, p±dp) lands in compressed-liquid — safe.
-        // HmassP_INPUTS at (hV, p±dp) lands in superheated vapor — safe.
-        const double dp_fd = max(p * 1.0e-4, 1.0);
+        // Compute (d rho/d p)|_h for each phase:
+        //   psiL = 0  (liquid treated as incompressible; the true value
+        //              ~ρ/K_T ≈ 5e-7 kg/m³/Pa is negligible beside psiV,
+        //              and the saturation-curve FD gives the wrong sign for
+        //              liquid water because ρL_sat decreases with p)
+        //   psiV via FD along the saturation curve (PQ_INPUTS at p±dp):
+        //              for vapour the sign is correct and the magnitude is
+        //              a good proxy for (∂ρV/∂p)|_h.
+        //              HmassP_INPUTS was used previously but fails with the
+        //              BICUBIC backend near pMin_ (compressed-liquid region
+        //              outside the table).
+        // Stencil points are clamped to [pMin_, pMax_]; dp_span is the
+        // actual pressure difference used as the FD denominator.
+        const double dp_fd  = max(p * 1.0e-4, 1.0);
+        const double p_hi   = min(p + dp_fd, pMax_);
+        const double p_lo   = max(p - dp_fd, pMin_);
+        const double dp_span = p_hi - p_lo;
 
-        fluid_->update(CoolProp::PQ_INPUTS, p, 0.0);
-        const double hL_loc = fluid_->hmass();
-        fluid_->update(CoolProp::HmassP_INPUTS, hL_loc, p + dp_fd);
-        const double rhoL_p = fluid_->rhomass();
-        fluid_->update(CoolProp::HmassP_INPUTS, hL_loc, p - dp_fd);
-        const double rhoL_m = fluid_->rhomass();
-        const double psiL   = (rhoL_p - rhoL_m) / (2.0 * dp_fd);
+        // psiL = (∂ρL/∂p)|_h.  The saturation-curve FD (ρL_sat at p±dp)
+        // gives a negative value for water because saturated liquid density
+        // decreases with rising pressure (Tsat increases, driving thermal
+        // expansion that outweighs mechanical compression).  The true
+        // constant-h liquid compressibility is small and positive
+        // (~ρ/K_T ≈ 5e-7 kg/m³/Pa) — negligible beside the vapour term.
+        // Treat liquid as incompressible: psiL = 0.
+        const double psiL = 0.0;
 
-        fluid_->update(CoolProp::PQ_INPUTS, p, 1.0);
-        const double hV_loc = fluid_->hmass();
-        fluid_->update(CoolProp::HmassP_INPUTS, hV_loc, p + dp_fd);
+        // psiV = (∂ρV/∂p)|_h via saturation-curve FD (PQ_INPUTS at p±dp).
+        // For vapour, saturated density increases with pressure, so the
+        // saturation-curve path gives the correct sign and order of magnitude.
+
+        fluid_->update(CoolProp::PQ_INPUTS, p_hi, 1.0);
         const double rhoV_p = fluid_->rhomass();
-        fluid_->update(CoolProp::HmassP_INPUTS, hV_loc, p - dp_fd);
+        fluid_->update(CoolProp::PQ_INPUTS, p_lo, 1.0);
         const double rhoV_m = fluid_->rhomass();
-        const double psiV   = (rhoV_p - rhoV_m) / (2.0 * dp_fd);
+        const double psiV   = (dp_span > 0) ? (rhoV_p - rhoV_m) / dp_span : 0.0;
 
-        const double p_gas = min(max(pc[c], pMinGas_), pMax_);
-        gas_->update(CoolProp::HmassP_INPUTS, h.primitiveField()[c], p_gas);
+        // Gas compressibility: use PT_INPUTS(p, T) rather than HmassP_INPUTS.
+        // The mixture enthalpy h is water-based and bears no relation to the
+        // Nitrogen enthalpy scale; passing it to HmassP_INPUTS can land inside
+        // Nitrogen's two-phase dome (especially near pMinGas_) where
+        // first_partial_deriv is undefined.  T_ is already updated by
+        // update_props() before update_psi() is called, so PT_INPUTS gives a
+        // well-defined single-phase superheated-vapor state for any mixture
+        // temperature well above Nitrogen's boiling point.
+        const double p_gas  = min(max(pc[c], pMinGas_), pMax_);
+        const double T_cell = T_.primitiveField()[c];
+        gas_->update(CoolProp::PT_INPUTS, p_gas, T_cell);
         const double psiG =
             gas_->first_partial_deriv(CoolProp::iDmass, CoolProp::iP, CoolProp::iHmass);
 
@@ -436,22 +523,18 @@ void Foam::CoolPropModelCalc::update_psi
 Foam::tmp<Foam::volScalarField>
 Foam::CoolPropModelCalc::equilibriumQuality(const volScalarField& h) const
 {
-    tmp<volScalarField> txbar
-        (
-            min(scalar(1), max(scalar(0), (h - hL_)/max(hV_ - hL_, dimensionedScalar("s", dimEnergy/dimMass, SMALL))))
-            );
-    return txbar;
+    return min(scalar(1), max(scalar(0),
+        (h - hL_)/stabilise(hV_ - hL_, dimensionedScalar("s", dimEnergy/dimMass, SMALL))
+    ));
 }
 
 
 Foam::tmp<Foam::volScalarField>
 Foam::CoolPropModelCalc::voidFraction(const volScalarField& rho) const
 {
-    tmp<volScalarField> talpha
-        (
-            min(scalar(1), max(scalar(0), (rhoL_ - rho)/max(rhoL_ - rhoV_, dimensionedScalar("s", dimDensity, SMALL))))
-            );
-    return talpha;
+    return min(scalar(1), max(scalar(0),
+        (rhoL_ - rho)/stabilise(rhoL_ - rhoV_, dimensionedScalar("s", dimDensity, SMALL))
+    ));
 }
 
 
@@ -472,20 +555,21 @@ Foam::tmp<Foam::volScalarField>
     volScalarField dpStar
         (
             pcritical_
-                ? mag((psat_ - p_)/max(pCrit - psat_, pSmall))     // high-pressure form
-                : mag((psat_ - p_)/max(psat_, pSmall))             // low-pressure form
+                ? mag((psat_ - p_)/stabilise(pCrit - psat_, pSmall))     // high-pressure form
+                : mag((psat_ - p_)/stabilise(psat_, pSmall))             // low-pressure form
             );
 
     // theta = theta_0 * alphaV^a * dpStar^b, clipped at theta_floor
     // (clip alphaV / dpStar away from 0 to avoid unbounded theta on pure liquid)
+    auto theta_base_floor = this->getOrDefault<scalar>("theta_base_floor", 1e-15);
     volScalarField theta
     (
         theta_0_
-       *pow(max(alphaV, scalar(1e-5)), alphaFracExp_.value())
-       *pow(max(dpStar, scalar(1e-5)), pNonDimExp_.value())
+       *pow(max(alphaV, theta_base_floor), alphaFracExp_)
+       *pow(max(dpStar, theta_base_floor), pNonDimExp_)
     );
 
-    return tmp<volScalarField>(max(theta, theta_floor_));
+    return tmp<volScalarField>(min(max(theta, theta_floor_), theta_max_));
 }
 
 
@@ -568,8 +652,8 @@ Foam::CoolPropModelCalc::modelSource
     const scalarField& xf = x.primitiveField();
     const scalarField& rf = rho.primitiveField();
 
-    const scalar a      = alphaFracExp_.value();
-    const scalar b      = pNonDimExp_.value();
+    const scalar a      = alphaFracExp_;
+    const scalar b      = pNonDimExp_;
     const scalar t0     = theta_0_.value();
     const scalar tfloor = theta_floor_.value();
 
@@ -638,17 +722,39 @@ Foam::CoolPropModelCalc::rho(const label patchi) const
 
 // --- initFromT --------------------------------------------------------
 //  Fill h_ from T_ and p_ via CoolProp, mirroring heThermo::init().
+//
+//  Two-phase cells (0 < x < 1) require special treatment: T == Tsat(p)
+//  there, so PT_INPUTS is ill-posed and hFromPT() falls back to hL(p).
+//  The stored vapour quality x_ carries the actual mixture state, so the
+//  correct restart enthalpy is  h = hL(p) + x*(hV(p) - hL(p)).
 
 void Foam::CoolPropModelCalc::initFromT()
 {
     // Interior cells
     const scalarField& pc = p_.primitiveField();
     const scalarField& Tc = T_.primitiveField();
+    const scalarField& xc = x_.primitiveField();
     scalarField& hc = h_.primitiveFieldRef();
 
     forAll(pc, i)
     {
-        hc[i] = hFromPT(min(max(pc[i], pMin_), pMax_), Tc[i]);
+        const scalar p_clip = min(max(pc[i], pMin_), pMax_);
+        const scalar xi     = xc[i];
+
+        if (xi > 0.0 && xi < 1.0)
+        {
+            // Two-phase cell: reconstruct h from stored x so that the
+            // post-restart state is consistent with the pre-restart hEqn.
+            fluid_->update(CoolProp::PQ_INPUTS, p_clip, 0.0);
+            const scalar hL = fluid_->hmass();
+            fluid_->update(CoolProp::PQ_INPUTS, p_clip, 1.0);
+            const scalar hV = fluid_->hmass();
+            hc[i] = hL + xi * (hV - hL);
+        }
+        else
+        {
+            hc[i] = hFromPT(p_clip, Tc[i]);
+        }
     }
 
     // Boundary patches — use operator== to set values directly,
@@ -685,7 +791,9 @@ void Foam::CoolPropModelCalc::initFromT()
 
 // --- internal helper: h from (p, T) via CoolProp --------------------
 //  In the two-phase dome (T == Tsat) PT_INPUTS is ill-posed; fall back
-//  to saturated-liquid enthalpy (conservative: caller can blend with x).
+//  to saturated-liquid enthalpy.  initFromT() handles two-phase cells
+//  separately using the stored x field, so this path is only reached for
+//  single-phase cells and boundary patches.
 
 Foam::scalar Foam::CoolPropModelCalc::hFromPT(scalar p, scalar T) const
 {

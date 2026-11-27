@@ -72,11 +72,12 @@ class CoolPropModelCalc
 
     // --- Downar-Zapolski / HRM parameters (from thermophysicalProperties) ---
     dimensionedScalar theta_0_;        // Theta_0   [s]
-    dimensionedScalar pNonDimExp_;     // exponent b on dimensionless dp  [-]
+    scalar pNonDimExp_;     // exponent b on dimensionless dp  [-]
     Switch            pcritical_;      // use critical-pressure (high-p) form
     Switch            compressible_;   // retain (d rho/d p) two-phase term
     dimensionedScalar theta_floor_;    // lower clip on theta  [s]
-    dimensionedScalar alphaFracExp_;   // exponent a on void fraction  [-]
+    dimensionedScalar theta_max_;      // upper clip on theta  [s]  (prevents alphaV→0 divergence)
+    scalar alphaFracExp_;   // exponent a on void fraction  [-]
 
     // --- references to externally owned solver fields ---
     volScalarField& rho_;
@@ -93,6 +94,9 @@ class CoolPropModelCalc
     scalar  pMin_, pMax_;   // pressure bounds for condensable lookups [Pa]
     scalar  pMinGas_;       // pressure floor for non-condensable gas lookups [Pa]
                             // auto-set to max(pMin_, gas triple-point pressure)
+    Switch  adiabatic_;     // mirror of the solver's 'adiabatic' switch
+    word    adiabatInletPatch_; // patch whose area-avg h sets h_ uniformly
+                                // when adiabatic=yes (empty → use initFromT)
     dimensionedScalar cpGas_;
 
     // --- CoolProp states (reused; do NOT use PropsSI per cell) ---
@@ -179,6 +183,7 @@ public:
             const Switch&            pcritical,
             const Switch&            compressible,
             const dimensionedScalar& theta_floor,
+            const dimensionedScalar& theta_max,
             const dimensionedScalar& alphaFracExp,
             volScalarField&          rho,
             volScalarField&          x,

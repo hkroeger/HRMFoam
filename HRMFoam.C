@@ -55,13 +55,12 @@ Description
 
 int main(int argc, char *argv[])
 {
-     #include "setRootCase.H"
+     #include "postProcess.H"
+
+     #include "setRootCaseLists.H"
      #include "createTime.H"
      #include "createDynamicFvMesh.H"
-     #include "readThermodynamicProperties.H"
      #include "readTransportProperties.H"
-     #include "readSYconstants.H"
-     #include "readSealconstants.H"
      #include "createFields.H"
      #include "setupSeal.H"
 

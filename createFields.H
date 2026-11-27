@@ -1,3 +1,7 @@
+   #include "readSYconstants.H"
+   #include "readSealconstants.H"
+   #include "readThermodynamicProperties.H"
+
     //Make conditional write option so that HRMFoam doesn't write so much data to file
     Switch writeFewerFields("no");
     writeFewerFields.readIfPresent("writeFewerFields", runTime.controlDict());
@@ -125,6 +129,7 @@
         pcritical,
         compressible,
         theta_floor,
+        theta_max,
         alphaFracExp,
         rho,
         x,

@@ -50,6 +50,11 @@ Switch lBoundRho("lBoundRho", thermophysicalProperties);
 //done with variables required for D-Z correlation
 dimensionedScalar theta_floor("theta_floor", thermophysicalProperties);
 
+// Upper clip for relaxation time; prevents theta → ∞ when alphaV → 0
+// (pure-liquid start with negative alphaFracExp).  Set to a large but
+// finite value, e.g.  theta_max [ s ] 1e3;
+dimensionedScalar theta_max("theta_max", thermophysicalProperties);
+
 dimensionedScalar rhoMin("rhoMin", thermophysicalProperties);
 
 Switch compressible
